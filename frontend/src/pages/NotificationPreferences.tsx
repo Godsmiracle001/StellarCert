@@ -1,5 +1,12 @@
 import React, { useEffect, useState } from 'react';
-import { Bell, CheckCircle, AlertTriangle, Info, Save } from 'lucide-react';
+import {
+    Bell,
+    CheckCircle,
+    AlertTriangle,
+    Info,
+    Save,
+    X,
+} from 'lucide-react';
 import { apiClient } from '../api';
 
 interface Preferences {
@@ -9,14 +16,32 @@ interface Preferences {
     errorEnabled: boolean;
 }
 
+type ToastState = {
+    type: 'success' | 'error';
+    message: string;
+} | null;
+
 export default function NotificationPreferences() {
     const [preferences, setPreferences] = useState<Preferences | null>(null);
     const [loading, setLoading] = useState(true);
     const [saving, setSaving] = useState(false);
+    const [toast, setToast] = useState<ToastState>(null);
 
     useEffect(() => {
         fetchPreferences();
     }, []);
+
+    useEffect(() => {
+        if (!toast) {
+            return undefined;
+        }
+
+        const timer = window.setTimeout(() => {
+            setToast(null);
+        }, 3000);
+
+        return () => window.clearTimeout(timer);
+    }, [toast]);
 
     const fetchPreferences = async () => {
         try {
@@ -48,9 +73,16 @@ export default function NotificationPreferences() {
                 method: 'PATCH',
                 body: JSON.stringify(preferences),
             });
-            // Could show a success toast here
+            setToast({
+                type: 'success',
+                message: 'Notification preferences saved successfully.',
+            });
         } catch (error) {
             console.error('Failed to save preferences:', error);
+            setToast({
+                type: 'error',
+                message: 'Failed to save notification preferences.',
+            });
         } finally {
             setSaving(false);
         }
@@ -76,6 +108,34 @@ export default function NotificationPreferences() {
 
     return (
         <div className="max-w-2xl mx-auto py-8">
+            {toast && (
+                <div className="fixed top-4 right-4 z-50 w-full max-w-sm px-4 sm:px-0">
+                    <div
+                        className={`flex items-start gap-3 rounded-lg border p-4 shadow-lg ${
+                            toast.type === 'success'
+                                ? 'border-green-200 bg-green-50 text-green-900 dark:border-green-800 dark:bg-green-900/30 dark:text-green-100'
+                                : 'border-red-200 bg-red-50 text-red-900 dark:border-red-800 dark:bg-red-900/30 dark:text-red-100'
+                        }`}
+                    >
+                        <div className="mt-0.5 flex-shrink-0">
+                            {toast.type === 'success' ? (
+                                <CheckCircle className="h-5 w-5" />
+                            ) : (
+                                <AlertTriangle className="h-5 w-5" />
+                            )}
+                        </div>
+                        <p className="flex-1 text-sm font-medium">{toast.message}</p>
+                        <button
+                            type="button"
+                            onClick={() => setToast(null)}
+                            className="flex-shrink-0 opacity-70 transition hover:opacity-100"
+                            aria-label="Dismiss notification"
+                        >
+                            <X className="h-4 w-4" />
+                        </button>
+                    </div>
+                </div>
+            )}
             <div className="bg-white dark:bg-slate-900 shadow rounded-lg overflow-hidden border border-gray-200 dark:border-slate-800">
                 <div className="px-6 py-5 border-b border-gray-200 dark:border-slate-800 flex items-center gap-3 bg-gray-50 dark:bg-slate-800/50">
                     <Bell className="w-6 h-6 text-primary" />

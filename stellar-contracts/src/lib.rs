@@ -197,7 +197,6 @@ impl CertificateContract {
             .set(&DataKey::Certificate(id.clone()), &cert);
     }
 
-
     /// Verify if a certificate is valid (active and not expired)
     pub fn is_valid(env: Env, id: String) -> bool {
         if let Some(cert) = env
@@ -333,7 +332,8 @@ impl CertificateContract {
 
         env.storage()
             .instance()
-            .set(&DataKey::PendingRequest(request_id), &request);
+            .set(&DataKey::PendingRequest(request_id.clone()), &request);
+        track_pending_request_id(&env, &request_id);
         request
     }
 
@@ -382,6 +382,14 @@ impl CertificateContract {
             };
         }
 
+        if request.rejections.contains(&approver) {
+            return SignatureResult {
+                success: false,
+                message: String::from_str(&env, "Request already rejected by this signer"),
+                final_status: OptionalRequestStatus::Some(request.status),
+            };
+        }
+
         request.approvals.push_back(approver);
 
         if request.approvals.len() >= config.threshold {
@@ -419,12 +427,31 @@ impl CertificateContract {
             };
         }
 
+        let config: MultisigConfig = env
+            .storage()
+            .instance()
+            .get(&DataKey::MultisigConfig(request.issuer.clone()))
+            .expect("Config not found");
+        if !config.signers.contains(&rejector) {
+            panic!("Not an authorized signer");
+        }
+
+        if request.approvals.contains(&rejector) {
+            return SignatureResult {
+                success: false,
+                message: String::from_str(&env, "Request already approved by this signer"),
+                final_status: OptionalRequestStatus::Some(request.status),
+            };
+        }
+
         if !request.rejections.contains(&rejector) {
             request.rejections.push_back(rejector);
         }
 
-        // Simplify rejection: one rejection doesn't necessarily fail the whole thing unless threshold can't be met
-        // For simplicity, we just track it.
+        let remaining_possible_approvals = config.signers.len() - request.rejections.len();
+        if remaining_possible_approvals < config.threshold {
+            request.status = RequestStatus::Rejected;
+        }
 
         env.storage()
             .instance()
@@ -488,32 +515,59 @@ impl CertificateContract {
 
     pub fn get_pending_requests_for_issuer(
         env: Env,
-        _issuer: Address,
+        issuer: Address,
         pagination: Pagination,
     ) -> PaginatedResult {
-        // Simplified return since iteration is hard
-        PaginatedResult {
-            data: Vec::new(&env),
-            total: 0,
-            page: pagination.page,
-            limit: pagination.limit,
-            has_next: false,
+        let request_ids = get_tracked_request_ids(&env);
+        let mut filtered = Vec::<PendingRequest>::new(&env);
+
+        for request_id in request_ids.iter() {
+            if let Some(request) = env
+                .storage()
+                .instance()
+                .get::<_, PendingRequest>(&DataKey::PendingRequest(request_id.clone()))
+            {
+                if request.status == RequestStatus::Pending && request.issuer == issuer {
+                    filtered.push_back(request);
+                }
+            }
         }
+
+        paginate_requests(&env, filtered, pagination)
     }
 
     pub fn get_pending_requests_for_signer(
         env: Env,
-        _signer: Address,
+        signer: Address,
         pagination: Pagination,
     ) -> PaginatedResult {
-        // Simplified return
-        PaginatedResult {
-            data: Vec::new(&env),
-            total: 0,
-            page: pagination.page,
-            limit: pagination.limit,
-            has_next: false,
+        let request_ids = get_tracked_request_ids(&env);
+        let mut filtered = Vec::<PendingRequest>::new(&env);
+
+        for request_id in request_ids.iter() {
+            if let Some(request) = env
+                .storage()
+                .instance()
+                .get::<_, PendingRequest>(&DataKey::PendingRequest(request_id.clone()))
+            {
+                if request.status != RequestStatus::Pending {
+                    continue;
+                }
+
+                let config = env
+                    .storage()
+                    .instance()
+                    .get::<_, MultisigConfig>(&DataKey::MultisigConfig(request.issuer.clone()));
+
+                if let Some(config) = config {
+                    if config.signers.contains(&signer) {
+                        filtered.push_back(request);
+                    }
+                }
+            }
         }
+
+        paginate_requests(&env, filtered, pagination)
     }
 
     pub fn cancel_request(env: Env, request_id: String, requester: Address) -> bool {
@@ -576,7 +630,7 @@ impl CertificateContract {
         let total_cost = BASE_VERIFICATION_COST + (COST_PER_CERTIFICATE * ids.len() as u64);
 
         VerificationReport {
-            total: ids.len() as u32,
+            total: ids.len(),
             successful,
             failed,
             total_cost,
@@ -620,5 +674,79 @@ impl CertificateContract {
         } else {
             None
         }
+    }
+}
+
+fn get_tracked_request_ids(env: &Env) -> Vec<String> {
+    env.storage()
+        .instance()
+        .get(&DataKey::PendingRequestIds)
+        .unwrap_or_else(|| Vec::new(env))
+}
+
+fn track_pending_request_id(env: &Env, request_id: &String) {
+    let mut request_ids = get_tracked_request_ids(env);
+    if !request_ids.contains(request_id) {
+        request_ids.push_back(request_id.clone());
+        env.storage()
+            .instance()
+            .set(&DataKey::PendingRequestIds, &request_ids);
+    }
+}
+
+fn paginate_requests(
+    env: &Env,
+    requests: Vec<PendingRequest>,
+    pagination: Pagination,
+) -> PaginatedResult {
+    let total = requests.len();
+    let page = if pagination.page == 0 {
+        1
+    } else {
+        pagination.page
+    };
+    let limit = pagination.limit;
+    let mut data = Vec::new(env);
+
+    if total == 0 || limit == 0 {
+        return PaginatedResult {
+            data,
+            total,
+            page,
+            limit,
+            has_next: false,
+        };
+    }
+
+    let start = page.saturating_sub(1).saturating_mul(limit);
+    if start >= total {
+        return PaginatedResult {
+            data,
+            total,
+            page,
+            limit,
+            has_next: false,
+        };
+    }
+
+    let mut end = start.saturating_add(limit);
+    if end > total {
+        end = total;
+    }
+
+    let mut index = start;
+    while index < end {
+        if let Some(request) = requests.get(index) {
+            data.push_back(request);
+        }
+        index += 1;
+    }
+
+    PaginatedResult {
+        data,
+        total,
+        page,
+        limit,
+        has_next: end < total,
     }
 }

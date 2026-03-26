@@ -31,6 +31,7 @@ pub enum DataKey {
     MultisigConfig(Address),
     IssuerAdmin(Address),
     PendingRequest(String),
+    PendingRequestIds,
 }
 
 #[contracttype]

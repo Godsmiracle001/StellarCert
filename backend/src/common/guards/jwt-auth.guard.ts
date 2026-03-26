@@ -44,9 +44,7 @@ export class JwtAuthGuard implements CanActivate {
     }
 
     try {
-      const payload = this.jwtService.verify(token, {
-        secret: process.env.JWT_SECRET || 'your-secret-key',
-      });
+      const payload = this.jwtService.verify(token);
       request.user = payload as User;
     } catch (error: unknown) {
       if (error instanceof Error && error.name === 'TokenExpiredError') {

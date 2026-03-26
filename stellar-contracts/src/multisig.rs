@@ -1,8 +1,8 @@
 use soroban_sdk::{contract, contractimpl, Address, Env, String, Vec};
 
 use crate::{
-    MultisigConfig, PendingRequest, RequestStatus, SignatureResult, OptionalRequestStatus, 
-    Pagination, PaginatedResult, DataKey
+    DataKey, MultisigConfig, OptionalRequestStatus, PaginatedResult, Pagination, PendingRequest,
+    RequestStatus, SignatureResult,
 };
 
 #[contract]
@@ -20,7 +20,7 @@ impl MultisigCertificateContract {
         admin: Address,
     ) {
         admin.require_auth();
-        
+
         // Validate parameters
         #[allow(clippy::unnecessary_cast)]
         if threshold == 0
@@ -30,12 +30,16 @@ impl MultisigCertificateContract {
         {
             panic!("Invalid multisig parameters");
         }
-        
+
         // Check if already initialized
-        if env.storage().instance().has(&DataKey::MultisigConfig(issuer.clone())) {
+        if env
+            .storage()
+            .instance()
+            .has(&DataKey::MultisigConfig(issuer.clone()))
+        {
             panic!("Multisig config already exists for this issuer");
         }
-        
+
         // Store configuration
         env.storage().instance().set(
             &DataKey::MultisigConfig(issuer.clone()),
@@ -45,7 +49,7 @@ impl MultisigCertificateContract {
                 max_signers,
             },
         );
-        
+
         // Store admin for this issuer
         env.storage()
             .instance()
@@ -124,7 +128,7 @@ impl MultisigCertificateContract {
         {
             panic!("Issuer does not have multisig configuration");
         }
-        
+
         // Check if request already exists
         if env
             .storage()
@@ -149,14 +153,15 @@ impl MultisigCertificateContract {
 
         env.storage()
             .instance()
-            .set(&DataKey::PendingRequest(request_id), &request);
+            .set(&DataKey::PendingRequest(request_id.clone()), &request);
+        track_pending_request_id(&env, &request_id);
         request
     }
 
     /// Approve a pending certificate request
     pub fn approve_request(env: Env, request_id: String, approver: Address) -> SignatureResult {
         approver.require_auth();
-        
+
         let mut request: PendingRequest = env
             .storage()
             .instance()
@@ -191,7 +196,7 @@ impl MultisigCertificateContract {
             .instance()
             .get(&DataKey::MultisigConfig(request.issuer.clone()))
             .expect("Multisig config not found");
-        
+
         // Check if approver is an authorized signer
         if !config.signers.contains(&approver) {
             return SignatureResult {
@@ -210,6 +215,14 @@ impl MultisigCertificateContract {
             };
         }
 
+        if request.rejections.contains(&approver) {
+            return SignatureResult {
+                success: false,
+                message: String::from_str(&env, "Request already rejected by this signer"),
+                final_status: OptionalRequestStatus::Some(request.status),
+            };
+        }
+
         // Add approval
         request.approvals.push_back(approver);
 
@@ -221,7 +234,7 @@ impl MultisigCertificateContract {
         env.storage()
             .instance()
             .set(&DataKey::PendingRequest(request_id), &request);
-        
+
         SignatureResult {
             success: true,
             message: String::from_str(&env, "Approval recorded"),
@@ -237,7 +250,7 @@ impl MultisigCertificateContract {
         _reason: Option<String>,
     ) -> SignatureResult {
         rejector.require_auth();
-        
+
         let mut request: PendingRequest = env
             .storage()
             .instance()
@@ -259,7 +272,7 @@ impl MultisigCertificateContract {
             .instance()
             .get(&DataKey::MultisigConfig(request.issuer.clone()))
             .expect("Multisig config not found");
-        
+
         // Check if rejector is an authorized signer
         if !config.signers.contains(&rejector) {
             return SignatureResult {
@@ -278,6 +291,14 @@ impl MultisigCertificateContract {
             };
         }
 
+        if request.approvals.contains(&rejector) {
+            return SignatureResult {
+                success: false,
+                message: String::from_str(&env, "Request already approved by this signer"),
+                final_status: OptionalRequestStatus::Some(request.status),
+            };
+        }
+
         // Add rejection
         request.rejections.push_back(rejector);
 
@@ -290,7 +311,7 @@ impl MultisigCertificateContract {
         env.storage()
             .instance()
             .set(&DataKey::PendingRequest(request_id), &request);
-        
+
         SignatureResult {
             success: true,
             message: String::from_str(&env, "Rejection recorded"),
@@ -305,7 +326,7 @@ impl MultisigCertificateContract {
             .instance()
             .get(&DataKey::PendingRequest(request_id.clone()))
             .expect("Request not found");
-            
+
         if request.status != RequestStatus::Approved {
             return false;
         }
@@ -340,21 +361,21 @@ impl MultisigCertificateContract {
     /// Cancel a pending request (only proposer can cancel)
     pub fn cancel_request(env: Env, request_id: String, requester: Address) -> bool {
         requester.require_auth();
-        
+
         let mut request: PendingRequest = env
             .storage()
             .instance()
             .get(&DataKey::PendingRequest(request_id.clone()))
             .expect("Request not found");
-            
+
         if request.proposer != requester {
             panic!("Only proposer can cancel the request");
         }
-        
+
         if request.status != RequestStatus::Pending {
             return false;
         }
-        
+
         request.status = RequestStatus::Rejected;
         env.storage()
             .instance()
@@ -365,34 +386,133 @@ impl MultisigCertificateContract {
     /// Get pending requests for an issuer (simplified pagination)
     pub fn get_pending_requests_for_issuer(
         env: Env,
-        _issuer: Address,
+        issuer: Address,
         pagination: Pagination,
     ) -> PaginatedResult {
-        // Simplified return since iteration is complex in Soroban
-        // In a real implementation, you would need to store request IDs in a list
-        PaginatedResult {
-            data: Vec::new(&env),
-            total: 0,
-            page: pagination.page,
-            limit: pagination.limit,
-            has_next: false,
+        let request_ids = get_tracked_request_ids(&env);
+        let mut filtered = Vec::<PendingRequest>::new(&env);
+
+        for request_id in request_ids.iter() {
+            if let Some(request) = env
+                .storage()
+                .instance()
+                .get::<_, PendingRequest>(&DataKey::PendingRequest(request_id.clone()))
+            {
+                if request.status == RequestStatus::Pending && request.issuer == issuer {
+                    filtered.push_back(request);
+                }
+            }
         }
+
+        paginate_requests(&env, filtered, pagination)
     }
 
     /// Get pending requests for a signer (simplified pagination)
     pub fn get_pending_requests_for_signer(
         env: Env,
-        _signer: Address,
+        signer: Address,
         pagination: Pagination,
     ) -> PaginatedResult {
-        // Simplified return since iteration is complex in Soroban
-        // In a real implementation, you would need to store request IDs in a list
-        PaginatedResult {
-            data: Vec::new(&env),
-            total: 0,
-            page: pagination.page,
-            limit: pagination.limit,
-            has_next: false,
+        let request_ids = get_tracked_request_ids(&env);
+        let mut filtered = Vec::<PendingRequest>::new(&env);
+
+        for request_id in request_ids.iter() {
+            if let Some(request) = env
+                .storage()
+                .instance()
+                .get::<_, PendingRequest>(&DataKey::PendingRequest(request_id.clone()))
+            {
+                if request.status != RequestStatus::Pending {
+                    continue;
+                }
+
+                let config = env
+                    .storage()
+                    .instance()
+                    .get::<_, MultisigConfig>(&DataKey::MultisigConfig(request.issuer.clone()));
+
+                if let Some(config) = config {
+                    if config.signers.contains(&signer) {
+                        filtered.push_back(request);
+                    }
+                }
+            }
         }
+
+        paginate_requests(&env, filtered, pagination)
+    }
+}
+
+fn get_tracked_request_ids(env: &Env) -> Vec<String> {
+    env.storage()
+        .instance()
+        .get(&DataKey::PendingRequestIds)
+        .unwrap_or_else(|| Vec::new(env))
+}
+
+fn track_pending_request_id(env: &Env, request_id: &String) {
+    let mut request_ids = get_tracked_request_ids(env);
+    if !request_ids.contains(request_id) {
+        request_ids.push_back(request_id.clone());
+        env.storage()
+            .instance()
+            .set(&DataKey::PendingRequestIds, &request_ids);
+    }
+}
+
+fn paginate_requests(
+    env: &Env,
+    requests: Vec<PendingRequest>,
+    pagination: Pagination,
+) -> PaginatedResult {
+    let total = requests.len();
+    let page = if pagination.page == 0 {
+        1
+    } else {
+        pagination.page
+    };
+    let limit = pagination.limit;
+    let mut data = Vec::new(env);
+
+    if total == 0 || limit == 0 {
+        return PaginatedResult {
+            data,
+            total,
+            page,
+            limit,
+            has_next: false,
+        };
+    }
+
+    let start = page.saturating_sub(1).saturating_mul(limit);
+    if start >= total {
+        return PaginatedResult {
+            data,
+            total,
+            page,
+            limit,
+            has_next: false,
+        };
+    }
+
+    let mut end = start.saturating_add(limit);
+    if end > total {
+        end = total;
+    }
+
+    let mut index = start;
+    while index < end {
+        if let Some(request) = requests.get(index) {
+            data.push_back(request);
+        }
+        index += 1;
+    }
+
+    PaginatedResult {
+        data,
+        total,
+        page,
+        limit,
+        has_next: end < total,
     }
 }
